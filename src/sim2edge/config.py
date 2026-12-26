@@ -7,8 +7,8 @@ from pathlib import Path
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# Hard-coded defense-in-depth root even when the NTFS partition is not mounted.
-FORBIDDEN_HOT_ROOTS: tuple[Path, ...] = (Path("/mnt/win_data"),)
+# Defense-in-depth roots even when NTFS partitions are not currently mounted.
+FORBIDDEN_HOT_ROOTS: tuple[Path, ...] = (Path("/mnt/win"), Path("/mnt/win_data"))
 
 _NTFS_FSTYPES = frozenset({"ntfs", "ntfs3", "fuseblk"})
 _MOUNTINFO_PATH = Path("/proc/self/mountinfo")
@@ -21,9 +21,7 @@ def _default_hot_dir() -> Path:
 
 
 def _default_cold_dir() -> Path:
-    """Prefer the NTFS data partition for cold artifacts, else Linux cache."""
-    if Path("/mnt/win_data").is_dir():
-        return Path("/mnt/win_data/sim2edge_cold")
+    """Native Linux Btrfs cache for cold artifacts (override with SIM2EDGE_COLD_DIR)."""
     return Path.home() / ".cache" / "sim2edge_cold"
 
 

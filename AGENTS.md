@@ -2,12 +2,12 @@
 
 ## Hardware & OS Constraints (Hard Limits)
 - Host: Acer Predator Helios Neo 16 (PHN16-72), i9-14900HX, RTX 4070 Laptop (8 GB VRAM, SM 8.9), 16 GB DDR5 RAM.
-- OS: Bare-metal Fedora KDE Plasma (200 GB Btrfs root) + Windows 11 data partition (800 GB NTFS).
+- OS: Bare-metal Fedora KDE Plasma (200 GB Btrfs root; keeping all project data on native Linux Btrfs).
 - VRAM ceiling: Total concurrent System 1 + System 2 must stay <= 6.5 GB VRAM.
 - RAM ceiling: Total active stack must stay <= 10.5 GB RAM.
-- Storage split (STRICT):
-  - HOT (Linux Btrfs): git repo, `.venv`, SQLite WAL databases (LangGraph checkpoints, Phoenix, batch telemetry), Qdrant HNSW indexes. NEVER place SQLite WAL files or `.venv` symlinks on NTFS.
-  - COLD (`/mnt/win_data/sim2edge_cold` if mounted, else `~/.cache/sim2edge_cold`): GGUF weights, Hugging Face caches, Anomaly-ShapeNet `.obj` meshes, raw NASA/MIL PDFs, Real-IAD offline subsets.
+- Storage layout (STRICT):
+  - HOT (Linux Btrfs, repo-local): git repo, `.venv`, SQLite WAL databases (LangGraph checkpoints, Phoenix, batch telemetry), Qdrant HNSW indexes. NEVER place hot/SQLite/Qdrant paths on any NTFS mount (e.g., `/mnt/win` or `/mnt/win_data`).
+  - COLD (Linux Btrfs, `~/.cache/sim2edge_cold`, overridable via `SIM2EDGE_COLD_DIR`): GGUF weights, Hugging Face caches, `mujoco_menagerie` UR5e, Anomaly-ShapeNet `.obj` meshes, raw NASA/MIL PDFs, Real-IAD offline subsets.
 - Containers: Use rootless `podman` / `podman compose`. Never assume Docker Desktop.
 - Python toolchain: Python 3.12 + `uv` (`pyproject.toml` + `uv.lock`). Never use bare `pip install`.
 

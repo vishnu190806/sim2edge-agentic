@@ -1,0 +1,29 @@
+# Rootless Podman Compose stack for Sim2Edge-Agentic System 2.
+# Run from the repository root:
+#   podman compose -f deploy/podman-compose.yml up -d
+# All ports bind to loopback only. Persistent state goes to repo-root ./.local_data/
+# (local Linux Btrfs; relative paths resolve from deploy/).
+
+services:
+  qdrant:
+    image: docker.io/qdrant/qdrant:v1.21.0
+    container_name: sim2edge-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+    volumes:
+      - ../.local_data/qdrant:/qdrant/storage:Z
+
+  phoenix:
+    image: docker.io/arizephoenix/phoenix:15.1.0-nonroot
+    container_name: sim2edge-phoenix
+    restart: unless-stopped
+    environment:
+      PHOENIX_WORKING_DIR: /data
+    ports:
+      - "127.0.0.1:6006:6006"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - ../.local_data/phoenix:/data:Z,U

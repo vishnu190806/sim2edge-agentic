@@ -38,6 +38,9 @@ perception = [
     "onnxslim>=0.1",
     "pycocotools>=2.0.7",
     "tensorrt>=10,<11",
+    "anomalib>=2.9.0",
+    "scikit-learn>=1.5",
+    "onnxscript>=0.2",
 ]
 # Pinned in later milestones.
 agents = []

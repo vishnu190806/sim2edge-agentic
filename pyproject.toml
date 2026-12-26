@@ -30,6 +30,15 @@ rl = [
     "gymnasium>=1.0",
     "stable-baselines3>=2.4",
 ]
+perception = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "rfdetr[train]>=1.0",
+    "onnx>=1.16",
+    "onnxslim>=0.1",
+    "pycocotools>=2.0.7",
+    "tensorrt>=10,<11",
+]
 # Pinned in later milestones.
 agents = []
 eval = []

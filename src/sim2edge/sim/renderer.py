@@ -11,7 +11,7 @@ from collections.abc import Sequence
 import mujoco
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from sim2edge.sim.scene import WRIST_CAMERA_NAME
 
@@ -33,6 +33,37 @@ class RenderObservation(BaseModel):
         if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
             raise ValueError("frame must be an HxWx3 uint8 RGB array")
         return frame
+
+
+class SegmentedRenderObservation(BaseModel):
+    """One RGB frame plus copied MuJoCo object-ID segmentation and ROI glare."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    frame: NDArray[np.uint8]
+    segmentation: NDArray[np.int32]
+    glare_ratio: float = Field(ge=0.0, le=1.0)
+    roi_pixels: int = Field(ge=0)
+
+    @field_validator("frame")
+    @classmethod
+    def _validate_frame(cls, frame: NDArray[np.uint8]) -> NDArray[np.uint8]:
+        if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+            raise ValueError("frame must be an HxWx3 uint8 RGB array")
+        return frame
+
+    @field_validator("segmentation")
+    @classmethod
+    def _validate_segmentation(cls, segmentation: NDArray[np.int32]) -> NDArray[np.int32]:
+        if segmentation.dtype != np.int32 or segmentation.ndim != 3 or segmentation.shape[2] != 2:
+            raise ValueError("segmentation must be an HxWx2 int32 MuJoCo segmentation array")
+        return segmentation
+
+    @model_validator(mode="after")
+    def _validate_matching_shapes(self) -> SegmentedRenderObservation:
+        if self.frame.shape[:2] != self.segmentation.shape[:2]:
+            raise ValueError("frame and segmentation spatial shapes must match")
+        return self
 
 
 class InspectionRenderer:
@@ -119,11 +150,23 @@ class InspectionRenderer:
 
     def capture(self, qpos: NDArray[np.float64] | Sequence[float]) -> RenderObservation:
         """Render RGB plus ROI specular-saturation fraction for ``qpos``."""
+        segmented = self.capture_with_segmentation(qpos)
+        return RenderObservation(
+            frame=segmented.frame,
+            glare_ratio=segmented.glare_ratio,
+            roi_pixels=segmented.roi_pixels,
+        )
+
+    def capture_with_segmentation(
+        self,
+        qpos: NDArray[np.float64] | Sequence[float],
+    ) -> SegmentedRenderObservation:
+        """Render RGB and copied MuJoCo geom-ID segmentation in one call."""
         self._ensure_open()
         self._set_qpos(qpos)
 
         rgb = np.ascontiguousarray(self._render_current(segmentation=False), dtype=np.uint8)
-        segmentation = np.asarray(self._render_current(segmentation=True))
+        segmentation = np.array(self._render_current(segmentation=True), dtype=np.int32, copy=True)
 
         is_geom = segmentation[..., 1] == int(mujoco.mjtObj.mjOBJ_GEOM)
         roi_mask = is_geom & np.isin(segmentation[..., 0], self._roi_geom_ids)
@@ -136,8 +179,9 @@ class InspectionRenderer:
             glare_ratio = float(np.count_nonzero(saturated & roi_mask) / roi_pixels)
             glare_ratio = min(1.0, max(0.0, glare_ratio))
 
-        return RenderObservation(
+        return SegmentedRenderObservation(
             frame=rgb,
+            segmentation=segmentation,
             glare_ratio=glare_ratio,
             roi_pixels=roi_pixels,
         )

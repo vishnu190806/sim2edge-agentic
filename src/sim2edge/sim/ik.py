@@ -356,8 +356,20 @@ class UR5eMinkIKController:
             solve_time_ms=(time.perf_counter() - start_time) * 1000.0,
         )
 
-    def solve_spherical(self, pose: SphericalPose) -> IKResult:
-        """Solve a validated spherical camera pose; reject unsafe constructs safely."""
+    def solve_spherical(
+        self,
+        pose: SphericalPose,
+        warm_start_qpos: NDArray[np.float64] | None = None,
+    ) -> IKResult:
+        """Solve a validated spherical camera pose; reject unsafe constructs safely.
+
+        ``warm_start_qpos`` is an optional validated joint configuration from the
+        previous view. A collision-free warm start is attempted before the
+        deterministic home/template cold-start seeds; if it cannot converge the
+        solver falls back to those seeds. Invalid warm-start arrays raise
+        ``ValueError`` rather than being silently ignored.
+        """
+        validated_warm_start = self._validate_warm_start(warm_start_qpos)
         start_time = time.perf_counter()
         self._configuration.update(self.home_qpos)
 
@@ -392,10 +404,19 @@ class UR5eMinkIKController:
                 min_clearance_m=clearance,
             )
 
-        return self._solve_target(target_pose, start_time=start_time)
+        return self._solve_target(
+            target_pose,
+            start_time=start_time,
+            warm_start_qpos=validated_warm_start,
+        )
 
-    def solve_pose(self, target_pose: mink.SE3) -> IKResult:
+    def solve_pose(
+        self,
+        target_pose: mink.SE3,
+        warm_start_qpos: NDArray[np.float64] | None = None,
+    ) -> IKResult:
         """Solve an arbitrary 6-DoF camera-site target with safe rejection."""
+        validated_warm_start = self._validate_warm_start(warm_start_qpos)
         start_time = time.perf_counter()
         self._configuration.update(self.home_qpos)
         if not self._target_is_safe_position(target_pose.translation()):
@@ -407,19 +428,107 @@ class UR5eMinkIKController:
                 collision_detected=collision,
                 min_clearance_m=clearance,
             )
-        return self._solve_target(target_pose, start_time=start_time)
+        return self._solve_target(
+            target_pose,
+            start_time=start_time,
+            warm_start_qpos=validated_warm_start,
+        )
 
     # Common shorthand used by callers that pass a SphericalPose.
     solve = solve_spherical
+
+    def _validate_warm_start(
+        self,
+        warm_start_qpos: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64] | None:
+        if warm_start_qpos is None:
+            return None
+        try:
+            candidate = np.asarray(warm_start_qpos, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("warm_start_qpos must be a numeric array") from exc
+        if candidate.shape != (self.model.nq,):
+            raise ValueError(
+                f"warm_start_qpos must have shape ({self.model.nq},), got {candidate.shape}"
+            )
+        if not np.all(np.isfinite(candidate)):
+            raise ValueError("warm_start_qpos contains non-finite values")
+        if not self._within_joint_limits(candidate):
+            raise ValueError("warm_start_qpos violates UR5e joint limits")
+        return candidate.copy()
+
+    def _run_seed(
+        self,
+        seed: NDArray[np.float64],
+        target_pose: mink.SE3,
+    ) -> tuple[NDArray[np.float64], float, float, bool, float]:
+        """Integrate one seed; return ``(qpos, pos_error, rot_error, converged, clearance)``."""
+        self._configuration.update(seed)
+        current = self._configuration.get_transform_frame_to_world(
+            CAMERA_SITE_NAME, "site"
+        )
+        pos_error, rot_error = _pose_errors(current, target_pose)
+
+        for _ in range(self.max_iters):
+            try:
+                velocity = mink.solve_ik(
+                    self._configuration,
+                    [self._frame_task, self._posture_task],
+                    dt=self.dt,
+                    solver="daqp",
+                    damping=self.damping,
+                    limits=self._limits,
+                )
+            except mink.MinkError:
+                break
+
+            next_qpos = self._configuration.integrate(velocity, self.dt)
+            next_qpos = np.clip(next_qpos, self._q_lower, self._q_upper)
+            self._configuration.update(next_qpos)
+
+            current = self._configuration.get_transform_frame_to_world(
+                CAMERA_SITE_NAME, "site"
+            )
+            pos_error, rot_error = _pose_errors(current, target_pose)
+            if (
+                pos_error <= self.position_tolerance_m
+                and rot_error <= self.orientation_tolerance_rad
+            ):
+                candidate = self._configuration.q.copy()
+                collision, clearance = self._measure_collision_clearance(candidate)
+                if not collision and self._within_joint_limits(candidate):
+                    return candidate, pos_error, rot_error, True, clearance
+                break
+
+        return self._configuration.q.copy(), pos_error, rot_error, False, 0.0
 
     def _solve_target(
         self,
         target_pose: mink.SE3,
         *,
         start_time: float,
+        warm_start_qpos: NDArray[np.float64] | None = None,
     ) -> IKResult:
         target_position = target_pose.translation()
         self._frame_task.set_target(target_pose)
+
+        if warm_start_qpos is not None:
+            warm_collision, _ = self._measure_collision_clearance(warm_start_qpos)
+            if not warm_collision:
+                candidate, pos_error, rot_error, converged, clearance = self._run_seed(
+                    warm_start_qpos,
+                    target_pose,
+                )
+                if converged:
+                    return IKResult(
+                        converged=True,
+                        qpos=tuple(float(value) for value in candidate),
+                        pos_error_m=pos_error,
+                        rot_error_rad=rot_error,
+                        min_clearance_m=clearance,
+                        collision_detected=False,
+                        solve_time_ms=(time.perf_counter() - start_time) * 1000.0,
+                    )
 
         best_qpos = self.home_qpos.copy()
         best_collision, best_clearance = self._home_clearance
@@ -434,52 +543,21 @@ class UR5eMinkIKController:
                 if seed_collision:
                     continue
 
-            self._configuration.update(seed)
-            current = self._configuration.get_transform_frame_to_world(
-                CAMERA_SITE_NAME, "site"
+            final_qpos, pos_error, rot_error, converged, clearance = self._run_seed(
+                seed,
+                target_pose,
             )
-            pos_error, rot_error = _pose_errors(current, target_pose)
-
-            for _ in range(self.max_iters):
-                try:
-                    velocity = mink.solve_ik(
-                        self._configuration,
-                        [self._frame_task, self._posture_task],
-                        dt=self.dt,
-                        solver="daqp",
-                        damping=self.damping,
-                        limits=self._limits,
-                    )
-                except mink.MinkError:
-                    break
-
-                next_qpos = self._configuration.integrate(velocity, self.dt)
-                next_qpos = np.clip(next_qpos, self._q_lower, self._q_upper)
-                self._configuration.update(next_qpos)
-
-                current = self._configuration.get_transform_frame_to_world(
-                    CAMERA_SITE_NAME, "site"
+            if converged:
+                return IKResult(
+                    converged=True,
+                    qpos=tuple(float(value) for value in final_qpos),
+                    pos_error_m=pos_error,
+                    rot_error_rad=rot_error,
+                    min_clearance_m=clearance,
+                    collision_detected=False,
+                    solve_time_ms=(time.perf_counter() - start_time) * 1000.0,
                 )
-                pos_error, rot_error = _pose_errors(current, target_pose)
-                if (
-                    pos_error <= self.position_tolerance_m
-                    and rot_error <= self.orientation_tolerance_rad
-                ):
-                    candidate = self._configuration.q.copy()
-                    collision, clearance = self._measure_collision_clearance(candidate)
-                    if not collision and self._within_joint_limits(candidate):
-                        return IKResult(
-                            converged=True,
-                            qpos=tuple(float(value) for value in candidate),
-                            pos_error_m=pos_error,
-                            rot_error_rad=rot_error,
-                            min_clearance_m=clearance,
-                            collision_detected=False,
-                            solve_time_ms=(time.perf_counter() - start_time) * 1000.0,
-                        )
-                    break
 
-            final_qpos = self._configuration.q.copy()
             score = pos_error + 0.1 * rot_error
             if score < best_score and self._within_joint_limits(final_qpos):
                 collision, clearance = self._measure_collision_clearance(final_qpos)

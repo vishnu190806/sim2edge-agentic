@@ -608,6 +608,44 @@ def preprocess_image(
     return tensor.unsqueeze(0).contiguous()
 
 
+def _load_rgb_numpy(image: str | Path | Image.Image | np.ndarray) -> np.ndarray:
+    if isinstance(image, (str, Path)):
+        with Image.open(image) as opened:
+            array = np.asarray(opened.convert("RGB"), dtype=np.uint8)
+    elif isinstance(image, Image.Image):
+        array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    elif isinstance(image, np.ndarray):
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError(f"Expected HWC RGB numpy image, got {image.shape}")
+        array = image.astype(np.uint8, copy=False)
+    else:
+        raise TypeError(f"Unsupported image input type: {type(image)!r}")
+    if not array.flags.writeable:
+        array = array.copy()
+    return np.ascontiguousarray(array)
+
+
+def preprocess_image_gpu(
+    image: str | Path | Image.Image | np.ndarray,
+    resolution: int,
+    device: str | torch.device,
+) -> torch.Tensor:
+    """GPU-side RF-DETR resize/normalize matching CPU torchvision numerics."""
+    array = _load_rgb_numpy(image)
+    target = torch.device(device)
+    tensor = torch.from_numpy(array).to(target, non_blocking=True)
+    tensor = tensor.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+    tensor = torch.nn.functional.interpolate(
+        tensor,
+        size=(resolution, resolution),
+        mode="bilinear",
+        align_corners=False,
+        antialias=False,
+    )
+    tensor = TF.normalize(tensor, list(IMAGENET_MEAN), list(IMAGENET_STD))
+    return tensor.contiguous()
+
+
 def _load_best_checkpoint_class_names(checkpoint_path: Path) -> list[str] | None:
     meta_path = checkpoint_path.parent / "model_meta.json"
     if meta_path.is_file():
@@ -635,11 +673,13 @@ class RFDETRSegPredictor:
         device: str | torch.device = "cuda:0",
         num_select: int | None = None,
         runner: TRTEngineRunner | None = None,
+        fast_preprocess: bool = False,
     ) -> None:
         self.backend = backend
         self.image_size = int(image_size)
         self.threshold = float(threshold)
         self.num_select = num_select
+        self.fast_preprocess = fast_preprocess
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -712,6 +752,8 @@ class RFDETRSegPredictor:
             if image.ndim != 4:
                 raise ValueError(f"Expected a 4-D NCHW tensor, got {tuple(image.shape)}")
             tensor = image
+        elif self.fast_preprocess and self.device.type == "cuda":
+            tensor = preprocess_image_gpu(image, self.resolution, self.device)
         else:
             tensor = preprocess_image(image, self.resolution)
         if tensor.device != self.device:

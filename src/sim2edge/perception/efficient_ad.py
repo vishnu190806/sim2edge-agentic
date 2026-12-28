@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from torchvision.transforms import functional as TF
 
 from sim2edge.config import Settings
@@ -29,6 +29,11 @@ from sim2edge.perception.trt_runner import (
 )
 
 _FILENAME_PATTERN = re.compile(r"^(?P<split>train|val)_p(?P<part>\d+)_v(?P<view>\d+)\.png$")
+
+ROI_AGGREGATORS: tuple[str, ...] = ("max", "top32_mean", "p99_8")
+DEFAULT_ROI_AGGREGATOR = "max"
+ROI_TOP_K = 32
+ROI_PERCENTILE = 0.998
 
 
 class AnomalibSplitView(BaseModel):
@@ -48,6 +53,7 @@ class AnomalibSplitView(BaseModel):
     test_normal_parts: list[str]
     counts: dict[str, int]
     manifest_path: Path
+    extra_train_normal_dirs: list[str] = Field(default_factory=list)
 
 
 class AnomalyResult(BaseModel):
@@ -155,6 +161,7 @@ def build_anomalib_split_view(
     *,
     seed: int = 42,
     calibration_normal_parts: int = 8,
+    extra_train_normal_dirs: Sequence[str | Path] = (),
 ) -> AnomalibSplitView:
     """Create a symlink-only, part-disjoint ``train/calibration/test`` view.
 
@@ -230,6 +237,40 @@ def build_anomalib_split_view(
 
     counts = {key: 0 for key in dirs}
     test_normal_parts: set[str] = set()
+    extra_dirs = [
+        Path(extra_dir).expanduser().resolve() for extra_dir in extra_train_normal_dirs
+    ]
+    extra_normal_files: list[tuple[str, Path]] = []
+    extra_resolved_dirs: list[str] = []
+    for index, extra_dir in enumerate(extra_dirs):
+        if not extra_dir.is_dir():
+            raise FileNotFoundError(f"Extra normal directory not found: {extra_dir}")
+        extra_normal_dir = next(
+            (
+                candidate
+                for candidate in (
+                    extra_dir / "anomalib_pcb" / "normal",
+                    extra_dir / "normal",
+                    extra_dir,
+                )
+                if candidate.is_dir()
+            ),
+            None,
+        )
+        if extra_normal_dir is None:
+            raise FileNotFoundError(
+                f"Extra normal directory has no normal/ folder: {extra_dir}"
+            )
+        extra_files = sorted(extra_normal_dir.glob("*.png"))
+        if not extra_files:
+            raise FileNotFoundError(
+                f"Extra normal directory contains no PNGs: {extra_normal_dir}"
+            )
+        for path in extra_files:
+            extra_normal_files.append((f"extra{index}_{path.name}", path))
+        extra_resolved_dirs.append(str(extra_normal_dir))
+
+    # Derive one contiguous category mapping from train, reused by all splits when names match.
     for path in normal_groups["train"]:
         _split, part, _view_id = _part_key(path.name)
         if part in training_part_set:
@@ -238,6 +279,10 @@ def build_anomalib_split_view(
         elif part in calibration_part_set:
             _ensure_symlink(dirs["calibration/normal"] / path.name, path)
             counts["calibration/normal"] += 1
+    # Extra normal-only viewpoints are training-only; never calibration or test.
+    for link_name, path in extra_normal_files:
+        _ensure_symlink(dirs["train/normal"] / link_name, path)
+        counts["train/normal"] += 1
     for path in normal_groups["val"]:
         _split, part, _view_id = _part_key(path.name)
         test_normal_parts.add(part)
@@ -262,6 +307,8 @@ def build_anomalib_split_view(
         "calibration_normal_parts_ids": calibration_parts,
         "test_normal_parts": sorted(test_normal_parts),
         "counts": counts,
+        "extra_train_normal_dirs": extra_resolved_dirs,
+        "extra_train_normal_frames": len(extra_normal_files),
         "symlink_only": True,
     }
     manifest_path = view_root / "manifest.json"
@@ -281,6 +328,7 @@ def build_anomalib_split_view(
         test_normal_parts=sorted(test_normal_parts),
         counts=counts,
         manifest_path=manifest_path,
+        extra_train_normal_dirs=extra_resolved_dirs,
     )
 
 
@@ -289,6 +337,7 @@ def resolve_anomalib_view(
     view_dir: str | Path | None = None,
     *,
     seed: int = 42,
+    extra_train_normal_dirs: Sequence[str | Path] = (),
 ) -> AnomalibSplitView:
     """Resolve or deterministically rebuild the cold-storage Anomalib view."""
     dataset_root = Path(dataset_dir).expanduser().resolve()
@@ -303,7 +352,12 @@ def resolve_anomalib_view(
         if view_dir is not None
         else default_view
     )
-    return build_anomalib_split_view(source, target, seed=seed)
+    return build_anomalib_split_view(
+        source,
+        target,
+        seed=seed,
+        extra_train_normal_dirs=extra_train_normal_dirs,
+    )
 
 
 def build_anomalib_folder(
@@ -455,11 +509,12 @@ def train_efficient_ad(
     dataset_dir: str | Path,
     output_dir: str | Path,
     *,
-    max_epochs: int = 20,
+    max_epochs: int = 60,
     seed: int = 42,
     export_trt: bool = True,
     num_workers: int = 2,
     device: str = "cuda",
+    extra_train_normal_dirs: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """Train Anomalib v2.9 EfficientAd-S, export ONNX, and build a TRT FP16 engine."""
     if max_epochs < 1:
@@ -470,7 +525,11 @@ def train_efficient_ad(
     settings = Settings()
     cache_root = configure_cold_cache(settings.cold_dir)
     prepare_imagenette_cache(cache_root)
-    view = resolve_anomalib_view(dataset_dir, seed=seed)
+    view = resolve_anomalib_view(
+        dataset_dir,
+        seed=seed,
+        extra_train_normal_dirs=extra_train_normal_dirs,
+    )
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     _seed_everything(seed)
@@ -562,11 +621,14 @@ def train_efficient_ad(
         "engine": str(engine_path) if engine_path is not None else None,
         "threshold": 0.5,
         "threshold_calibrated": False,
+        "roi_masked": True,
+        "roi_aggregator": DEFAULT_ROI_AGGREGATOR,
         "target_der": 0.02,
         "seed": seed,
         "max_epochs": max_epochs,
         "view_dir": str(view.view_dir),
         "view_manifest": str(view.manifest_path),
+        "extra_train_normal_dirs": view.extra_train_normal_dirs,
         "imagenet_dir": str(cache_root / "imagenette2"),
         "onnx_info": onnx_info,
     }
@@ -610,6 +672,166 @@ def calibrate_threshold(
         "calibration_count": int(scores.size),
         "max_allowed_escapes": max_escapes,
     }
+
+
+def calibrate_operating_point(
+    abnormal_scores: Sequence[float],
+    normal_scores: Sequence[float],
+    *,
+    max_fcr: float = 0.10,
+    der_targets: Sequence[float] = (0.05, 0.02),
+) -> dict[str, Any]:
+    """Select a low-glare ROI operating point with bounded false-call rate.
+
+    Candidates are unique non-negative scores. Among thresholds whose calibration
+    FCR is ``<= max_fcr``, the threshold maximizing Youden ``J = TPR - FCR`` is
+    selected deterministically; ties prefer lower FCR, higher TPR, then higher
+    threshold. If no feasible candidate has positive ``J``, the best feasible F1
+    point is selected instead. Reference FCR values at DER-bounded thresholds
+    are always returned for logging.
+    """
+    abn = np.asarray([float(value) for value in abnormal_scores], dtype=np.float64)
+    norm = np.asarray([float(value) for value in normal_scores], dtype=np.float64)
+    if abn.size == 0:
+        raise ValueError("abnormal_scores must not be empty")
+    if norm.size == 0:
+        raise ValueError("normal_scores must not be empty")
+    if not np.isfinite(abn).all():
+        raise ValueError("abnormal_scores must contain only finite values")
+    if not np.isfinite(norm).all():
+        raise ValueError("normal_scores must contain only finite values")
+    if not math.isfinite(max_fcr) or not 0.0 <= max_fcr <= 1.0:
+        raise ValueError(f"max_fcr must be in [0, 1], got {max_fcr}")
+    targets = [float(target) for target in der_targets]
+    for target in targets:
+        if not math.isfinite(target) or not 0.0 <= target < 1.0:
+            raise ValueError(f"der_targets must be in [0, 1), got {target}")
+    abn = np.sort(abn)
+    norm = np.sort(norm)
+
+    combined = np.concatenate([abn, norm])
+    candidates = np.unique(
+        np.concatenate(
+            [
+                abn,
+                norm,
+                np.array(
+                    [0.0, np.nextafter(float(combined.max()), np.inf)],
+                    dtype=np.float64,
+                ),
+            ]
+        )
+    )
+    candidates = np.clip(candidates, 0.0, None)
+    abn_ge = abn.size - np.searchsorted(abn, candidates, side="left")
+    norm_ge = norm.size - np.searchsorted(norm, candidates, side="left")
+    tpr = abn_ge / abn.size
+    fcr = norm_ge / norm.size
+    youden_j = tpr - fcr
+    tp = abn_ge.astype(np.float64)
+    fp = norm_ge.astype(np.float64)
+    fn = abn.size - tp
+    f1_denom = 2.0 * tp + fp + fn
+    f1 = np.divide(
+        2.0 * tp,
+        f1_denom,
+        out=np.zeros_like(tp),
+        where=f1_denom > 0.0,
+    )
+
+    feasible = np.flatnonzero(fcr <= max_fcr + 1e-12)
+    if feasible.size == 0:
+        raise RuntimeError("No threshold satisfies the bounded false-call rate")
+    best = min(
+        feasible.tolist(),
+        key=lambda idx: (
+            -float(youden_j[idx]),
+            float(fcr[idx]),
+            -float(tpr[idx]),
+            -float(candidates[idx]),
+        ),
+    )
+    criterion = "bounded_fcr_youden_j"
+    if float(youden_j[best]) <= 0.0:
+        best = min(
+            feasible.tolist(),
+            key=lambda idx: (
+                -float(f1[idx]),
+                float(fcr[idx]),
+                -float(tpr[idx]),
+                -float(candidates[idx]),
+            ),
+        )
+        criterion = "bounded_fcr_f1"
+
+    threshold = float(candidates[best])
+    escapes = int(abn.size - int(abn_ge[best]))
+    false_calls = int(norm_ge[best])
+    der_bounded: dict[str, dict[str, float | int]] = {}
+    for target in targets:
+        base = calibrate_threshold(abn, target_der=target)
+        bounded_threshold = max(float(base["threshold"]), 0.0)
+        bounded_escapes = int(np.count_nonzero(abn < bounded_threshold))
+        bounded_false_calls = int(np.count_nonzero(norm >= bounded_threshold))
+        der_bounded[f"der_le_{target:.2f}"] = {
+            "target_der": target,
+            "threshold": bounded_threshold,
+            "calibration_der": float(bounded_escapes / abn.size),
+            "calibration_escapes": bounded_escapes,
+            "calibration_fcr": float(bounded_false_calls / norm.size),
+            "calibration_false_calls": bounded_false_calls,
+        }
+
+    return {
+        "threshold": threshold,
+        "criterion": criterion,
+        "max_fcr": float(max_fcr),
+        "calibration_der": float(escapes / abn.size),
+        "calibration_escapes": escapes,
+        "calibration_count": int(abn.size),
+        "calibration_fcr": float(false_calls / norm.size),
+        "calibration_false_calls": false_calls,
+        "calibration_normal_count": int(norm.size),
+        "tpr": float(tpr[best]),
+        "youden_j": float(youden_j[best]),
+        "f1": float(f1[best]),
+        "der_bounded": der_bounded,
+    }
+
+
+def validate_roi_mask(
+    roi_mask: np.ndarray,
+    *,
+    image_size: int = 512,
+) -> np.ndarray:
+    """Validate an exact 2-D boolean ROI mask with at least one selected pixel."""
+    if not isinstance(roi_mask, np.ndarray):
+        raise TypeError(f"roi_mask must be a numpy.ndarray, got {type(roi_mask)!r}")
+    if roi_mask.dtype != np.bool_:
+        raise ValueError(f"roi_mask must have dtype bool, got {roi_mask.dtype}")
+    if roi_mask.shape != (image_size, image_size):
+        raise ValueError(
+            f"roi_mask must have shape {(image_size, image_size)}, got {roi_mask.shape}"
+        )
+    if not bool(roi_mask.any()):
+        raise ValueError("roi_mask must contain at least one True pixel")
+    return np.ascontiguousarray(roi_mask, dtype=np.bool_)
+
+
+def _roi_aggregate_values(values: torch.Tensor, aggregator: str) -> torch.Tensor:
+    """Aggregate masked anomaly-map values on-device without host transfer."""
+    if values.numel() == 0:
+        raise ValueError("ROI aggregation requires at least one value")
+    if aggregator == "max":
+        return values.max()
+    if aggregator == "top32_mean":
+        k = min(ROI_TOP_K, int(values.numel()))
+        return torch.topk(values, k=k, largest=True, sorted=False).values.mean()
+    if aggregator == "p99_8":
+        return torch.quantile(values, ROI_PERCENTILE)
+    raise ValueError(
+        f"Unsupported ROI aggregator: {aggregator!r}; expected one of {ROI_AGGREGATORS}"
+    )
 
 
 def _build_anomaly_result(
@@ -715,15 +937,22 @@ class EfficientAdPredictor:
         engine_path: str | Path | None = None,
         threshold: float = 0.5,
         image_size: int = 512,
+        roi_aggregator: str = DEFAULT_ROI_AGGREGATOR,
         device: str | torch.device = "cuda:0",
         model: Any | None = None,
         runner: TRTEngineRunner | None = None,
     ) -> None:
         if backend not in ("pytorch", "tensorrt"):
             raise ValueError(f"Unsupported backend: {backend!r}")
+        if roi_aggregator not in ROI_AGGREGATORS:
+            raise ValueError(
+                f"Unsupported ROI aggregator: {roi_aggregator!r}; "
+                f"expected one of {ROI_AGGREGATORS}"
+            )
         self.backend = backend
         self.threshold = float(threshold)
         self.image_size = int(image_size)
+        self.roi_aggregator = roi_aggregator
         self.device = torch.device(device)
         if self.device.type == "cuda":
             if not torch.cuda.is_available():
@@ -807,14 +1036,7 @@ class EfficientAdPredictor:
                 pred_score = torch.amax(anomaly_map, dim=(-2, -1))
         return pred_score, anomaly_map
 
-    def _result_from_outputs(
-        self,
-        pred_score: torch.Tensor,
-        anomaly_map: torch.Tensor,
-        *,
-        threshold: float,
-        include_map: bool,
-    ) -> AnomalyResult:
+    def _resize_anomaly_map(self, anomaly_map: torch.Tensor) -> torch.Tensor:
         target_size = (self.image_size, self.image_size)
         if tuple(anomaly_map.shape[-2:]) != target_size:
             resized = F.interpolate(
@@ -825,20 +1047,67 @@ class EfficientAdPredictor:
             )
         else:
             resized = anomaly_map.float()
-        map_2d = resized.reshape(target_size)
-        peak_index = torch.argmax(map_2d)
-        area_ratio = (map_2d >= float(threshold)).float().mean()
-        stats = torch.stack(
-            [
-                map_2d.max(),
-                map_2d.mean(),
-                map_2d.std(unbiased=False),
-                area_ratio,
-                peak_index.to(map_2d.dtype),
-                pred_score.reshape(-1)[0].float(),
-            ]
-        ).detach().cpu().tolist()
-        peak_score, map_mean, map_std, area, peak_flat, score = (float(v) for v in stats)
+        return resized.reshape(target_size)
+
+    def _prepare_roi_mask(self, roi_mask: np.ndarray | None) -> torch.Tensor | None:
+        if roi_mask is None:
+            return None
+        validated = validate_roi_mask(roi_mask, image_size=self.image_size)
+        return torch.from_numpy(validated).to(self.device)
+
+    def _result_from_outputs(
+        self,
+        pred_score: torch.Tensor,
+        anomaly_map: torch.Tensor,
+        *,
+        threshold: float,
+        include_map: bool,
+        roi_mask: torch.Tensor | None = None,
+        roi_aggregator: str | None = None,
+    ) -> AnomalyResult:
+        map_2d = self._resize_anomaly_map(anomaly_map)
+        if roi_mask is None:
+            peak_index = torch.argmax(map_2d)
+            area_ratio = (map_2d >= float(threshold)).float().mean()
+            stats = torch.stack(
+                [
+                    map_2d.max(),
+                    map_2d.mean(),
+                    map_2d.std(unbiased=False),
+                    area_ratio,
+                    peak_index.to(map_2d.dtype),
+                    pred_score.reshape(-1)[0].float(),
+                ]
+            ).detach().cpu().tolist()
+            peak_score, map_mean, map_std, area, peak_flat, score = (
+                float(v) for v in stats
+            )
+        else:
+            if roi_mask.shape != map_2d.shape or roi_mask.dtype != torch.bool:
+                raise ValueError(
+                    f"roi_mask tensor must be bool with shape {tuple(map_2d.shape)}, "
+                    f"got {tuple(roi_mask.shape)} {roi_mask.dtype}"
+                )
+            if not bool(roi_mask.any().item()):
+                raise ValueError("roi_mask must contain at least one True pixel")
+            roi_values = map_2d[roi_mask]
+            aggregator = self.roi_aggregator if roi_aggregator is None else roi_aggregator
+            score_tensor = _roi_aggregate_values(roi_values, aggregator)
+            masked_for_peak = map_2d.masked_fill(~roi_mask, float("-inf"))
+            peak_index = torch.argmax(masked_for_peak)
+            stats = torch.stack(
+                [
+                    roi_values.max(),
+                    roi_values.mean(),
+                    roi_values.std(unbiased=False),
+                    (roi_values >= float(threshold)).float().mean(),
+                    peak_index.to(map_2d.dtype),
+                    score_tensor,
+                ]
+            ).detach().cpu().tolist()
+            peak_score, map_mean, map_std, area, peak_flat, score = (
+                float(v) for v in stats
+            )
         peak_y, peak_x = divmod(int(peak_flat), self.image_size)
         result = AnomalyResult(
             anomaly_score=score,
@@ -858,7 +1127,7 @@ class EfficientAdPredictor:
                 else None
             ),
         )
-        del resized, map_2d
+        del map_2d
         return result
 
     def predict(
@@ -867,9 +1136,22 @@ class EfficientAdPredictor:
         *,
         threshold: float | None = None,
         return_map: bool = False,
+        roi_mask: np.ndarray | None = None,
+        roi_aggregator: str | None = None,
     ) -> AnomalyResult:
-        """Predict anomaly score, localization stats, and optional 512x512 map."""
+        """Predict anomaly score, localization stats, and optional 512x512 map.
+
+        When ``roi_mask`` is supplied, the anomaly score, peak localization,
+        mean/std, and high-anomaly area ratio are all computed strictly inside
+        that exact mask. Without it, legacy full-frame scoring is unchanged.
+        """
         active_threshold = self.threshold if threshold is None else float(threshold)
+        if roi_aggregator is not None and roi_aggregator not in ROI_AGGREGATORS:
+            raise ValueError(
+                f"Unsupported ROI aggregator: {roi_aggregator!r}; "
+                f"expected one of {ROI_AGGREGATORS}"
+            )
+        roi_tensor = self._prepare_roi_mask(roi_mask)
         batch = self._prepare_input(image)
         pred_score, anomaly_map = self._forward_tensor(batch)
         return self._result_from_outputs(
@@ -877,13 +1159,33 @@ class EfficientAdPredictor:
             anomaly_map,
             threshold=active_threshold,
             include_map=return_map,
+            roi_mask=roi_tensor,
+            roi_aggregator=roi_aggregator,
         )
 
-    def score(self, image: Any) -> float:  # noqa: ANN401
+    def score(
+        self,
+        image: Any,  # noqa: ANN401
+        *,
+        roi_mask: np.ndarray | None = None,
+        roi_aggregator: str | None = None,
+    ) -> float:
         """Return just the anomaly score for calibration/evaluation loops."""
+        if roi_aggregator is not None and roi_aggregator not in ROI_AGGREGATORS:
+            raise ValueError(
+                f"Unsupported ROI aggregator: {roi_aggregator!r}; "
+                f"expected one of {ROI_AGGREGATORS}"
+            )
+        roi_tensor = self._prepare_roi_mask(roi_mask)
         batch = self._prepare_input(image)
-        pred_score, _ = self._forward_tensor(batch)
-        return float(pred_score.reshape(-1)[0].detach().cpu().item())
+        pred_score, anomaly_map = self._forward_tensor(batch)
+        if roi_tensor is None:
+            return float(pred_score.reshape(-1)[0].detach().cpu().item())
+        map_2d = self._resize_anomaly_map(anomaly_map)
+        roi_values = map_2d[roi_tensor]
+        aggregator = self.roi_aggregator if roi_aggregator is None else roi_aggregator
+        score_tensor = _roi_aggregate_values(roi_values, aggregator)
+        return float(score_tensor.detach().cpu().item())
 
     def benchmark(
         self,

@@ -14,12 +14,18 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field
 
 from sim2edge.config import Settings
-from sim2edge.perception.efficient_ad import AnomalyResult, EfficientAdPredictor, _cleanup_cuda
+from sim2edge.perception.efficient_ad import (
+    DEFAULT_ROI_AGGREGATOR,
+    AnomalyResult,
+    EfficientAdPredictor,
+    _cleanup_cuda,
+)
 from sim2edge.perception.rfdetr_seg import RFDETRSegPredictor, SegmentationResult
 from sim2edge.perception.trt_runner import LatencyStats, current_process_vram_mb
 
 RouteDecision = Literal["FAST_PASS", "NBV_RESCAN", "ESCALATE_AGENT"]
 DEFECT_CLASSES: tuple[str, ...] = ("solder_bridge", "lifted_lead", "surface_scratch")
+PCB_ROI_LABELS: tuple[str, ...] = ("pcb_board", "ic_package")
 
 
 class ComplexityRouterConfig(BaseModel):
@@ -154,6 +160,31 @@ def _validate_rgb_512(rgb_512: np.ndarray) -> np.ndarray:
     return rgb_512
 
 
+def build_pcb_roi_mask(
+    segmentation: SegmentationResult,
+    *,
+    roi_labels: Sequence[str] = PCB_ROI_LABELS,
+) -> np.ndarray:
+    """Build the exact ``pcb_board ∪ ic_package`` ROI mask.
+
+    No outward dilation is applied so board/fixture border edges cannot leak
+    into anomaly scoring. If the union is empty (e.g., no detection), fall back
+    to the central 50% square of the frame.
+    """
+    if not isinstance(segmentation, SegmentationResult):
+        raise TypeError("segmentation must be a SegmentationResult")
+    image_size = int(segmentation.image_size)
+    wanted = set(roi_labels)
+    roi = np.zeros((image_size, image_size), dtype=np.bool_)
+    for label, mask in zip(segmentation.labels, segmentation.masks, strict=True):
+        if label in wanted:
+            roi |= mask
+    if not bool(roi.any()):
+        margin = image_size // 4
+        roi[margin : image_size - margin, margin : image_size - margin] = True
+    return np.ascontiguousarray(roi, dtype=np.bool_)
+
+
 class System1PerceptionPipeline:
     """Concurrent TensorRT FP16 RF-DETR-Seg and EfficientAd-S perception pipeline."""
 
@@ -200,14 +231,18 @@ class System1PerceptionPipeline:
             if not anomaly_engine.is_file():
                 raise FileNotFoundError(f"EfficientAd TensorRT engine not found: {anomaly_engine}")
             threshold = anomaly_threshold
+            roi_aggregator = DEFAULT_ROI_AGGREGATOR
             meta_path = anomaly_dir / "model_meta.json"
-            if threshold is None and meta_path.is_file():
+            if meta_path.is_file():
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                threshold = float(meta.get("threshold", 0.5))
+                if threshold is None:
+                    threshold = float(meta.get("threshold", 0.5))
+                roi_aggregator = str(meta.get("roi_aggregator", DEFAULT_ROI_AGGREGATOR))
             anomaly_predictor = EfficientAdPredictor(
                 backend="tensorrt",
                 engine_path=anomaly_engine,
                 threshold=0.5 if threshold is None else threshold,
+                roi_aggregator=roi_aggregator,
                 device=self.device,
             )
         self._seg_predictor = seg_predictor
@@ -230,11 +265,12 @@ class System1PerceptionPipeline:
         self._synchronize()
         started = time.perf_counter()
         segmentation = self._seg_predictor.predict(rgb_512)
-        anomaly = self._anomaly_predictor.predict(rgb_512)
-        self._synchronize()
-        inference_ms = (time.perf_counter() - started) * 1000.0
         if not isinstance(segmentation, SegmentationResult):
             raise TypeError("seg_predictor.predict must return SegmentationResult")
+        roi_mask = build_pcb_roi_mask(segmentation)
+        anomaly = self._anomaly_predictor.predict(rgb_512, roi_mask=roi_mask)
+        self._synchronize()
+        inference_ms = (time.perf_counter() - started) * 1000.0
         if not isinstance(anomaly, AnomalyResult):
             raise TypeError("anomaly_predictor.predict must return AnomalyResult")
         defect = extract_defect_features(
